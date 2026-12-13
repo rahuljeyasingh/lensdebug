@@ -1,6 +1,6 @@
 import pytest
 
-from lensdebug.capture import make_batches, pad_batch
+from lensdebug.capture import CaptureConfig, make_batches, pad_batch, plan_batches
 from lensdebug.hooks import HookKind, HookPoint, all_hook_points, resolve_hooks
 
 
@@ -33,6 +33,13 @@ def test_make_batches_respects_budget():
     assert sorted(i for b in batches for i in b) == list(range(len(lengths)))
     for b in batches:
         assert len(b) == 1 or len(b) * max(lengths[i] for i in b) <= 10
+
+
+def test_plan_batches_defaults_to_one_prompt_each():
+    lengths = [5, 1, 9]
+    assert plan_batches(lengths, CaptureConfig()) == [[0], [1], [2]]
+    cfg = CaptureConfig(batch_prompts=True, max_batch_tokens=10)
+    assert plan_batches(lengths, cfg) == make_batches(lengths, 10)
 
 
 def test_pad_batch():

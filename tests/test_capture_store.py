@@ -19,7 +19,7 @@ def test_capture_and_reload_all_hooks(adapter, prompts, tmp_path):
     store = ActivationStore(tmp_path / "store")
     # small batch budget forces several padded batches
     result = CaptureEngine(adapter, store).capture(
-        prompts, CaptureConfig(max_batch_tokens=16, topk=5, name="t"))
+        prompts, CaptureConfig(batch_prompts=True, max_batch_tokens=16, topk=5, name="t"))
     assert result.n_prompts == len(prompts)
     assert result.n_hooks == 5 * adapter.info.n_layers
     store.close()
@@ -80,3 +80,15 @@ def test_delete_run(gpt2_adapter, tmp_path):
     assert store.list_runs() == []
     with pytest.raises(KeyError):
         store.activations(res.run_id, HookPoint("mlp_out", 0), 0)
+
+
+def test_default_capture_matches_single_runs_exactly(gpt2_adapter, prompts, tmp_path):
+    """By default each prompt runs alone, so stored values equal a live run bit for bit."""
+    store = ActivationStore(tmp_path)
+    res = CaptureEngine(gpt2_adapter, store).capture(prompts[:4])
+    run = store.get_run(res.run_id)
+    assert run.meta["batch_prompts"] is False
+    for idx, text in enumerate(prompts[:4]):
+        expected, _ = single_prompt_activations(gpt2_adapter, text)
+        for name in run.hooks:
+            np.testing.assert_array_equal(store.activations(run.id, name, idx), expected[name])

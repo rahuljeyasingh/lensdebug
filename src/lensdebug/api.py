@@ -48,6 +48,7 @@ class CaptureRequest(BaseModel):
     prompts: list[str] = Field(min_length=1)
     hooks: str | list[str] | None = "all"
     max_tokens: int = Field(256, ge=1)
+    batch_prompts: bool = False
     max_batch_tokens: int = Field(512, ge=1)
     store_dtype: Literal["float32", "float16"] = "float32"
     topk: int = Field(10, ge=0, le=100)

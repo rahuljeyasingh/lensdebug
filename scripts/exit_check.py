@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from lensdebug.adapters import load_model
-from lensdebug.capture import CaptureConfig, CaptureEngine, make_batches, pad_batch
+from lensdebug.capture import CaptureConfig, CaptureEngine, pad_batch, plan_batches
 from lensdebug.hooks import HookKind, HookPoint, all_hook_points
 from lensdebug.store import ActivationStore
 
@@ -71,6 +71,8 @@ def main() -> int:
     ap.add_argument("--no-chat-template", action="store_true",
                     help="feed raw prompts instead of the model's chat format")
     ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--batch", action="store_true",
+                    help="batch prompts by length (faster; bf16 values depend on the batch)")
     ap.add_argument("--max-batch-tokens", type=int, default=512)
     ap.add_argument("--store-dtype", default="float32", choices=["float32", "float16"])
     ap.add_argument("--budget-gb", type=float, default=4.0,
@@ -111,7 +113,7 @@ def main() -> int:
     print(f"Capturing {len(hooks)} hook points for {len(prompts)} prompts into {store_dir} ...")
     res = CaptureEngine(ad, store).capture(
         prompts,
-        CaptureConfig(hooks="all", max_tokens=args.max_tokens,
+        CaptureConfig(hooks="all", max_tokens=args.max_tokens, batch_prompts=args.batch,
                       max_batch_tokens=args.max_batch_tokens, store_dtype=args.store_dtype,
                       name="exit-check"),
         on_progress=lambda d, t: print(f"\r  {d}/{t} prompts", end="", flush=True),
@@ -155,7 +157,8 @@ def main() -> int:
     # depends a little on batch shape (different matmul kernels round differently).
     records = store.prompts(run.id)
     lengths = [p.n_tokens for p in records]
-    batches = make_batches(lengths, args.max_batch_tokens)
+    batches = plan_batches(lengths, CaptureConfig(batch_prompts=args.batch,
+                                                  max_batch_tokens=args.max_batch_tokens))
     same_batch_worst = 0.0
     alone_drift: dict[str, float] = {}
     for idx in sorted({0, len(prompts) // 2, len(prompts) - 1}):

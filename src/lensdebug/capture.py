@@ -1,10 +1,16 @@
 """Capture engine: run prompts through a model and stream activations to disk.
 
-Nothing large stays on the GPU. Each hook copies its slice of the batch to the
-CPU as the forward pass reaches it, the batch is written to the store, and the
-next batch starts. Prompts are batched by length (right padding, which is exact
-for causal models) under a token budget, so VRAM use is bounded by
-``max_batch_tokens`` rather than by the size of the prompt set.
+Nothing large stays on the GPU. Each hook copies its activation to the CPU as
+the forward pass reaches it, the prompt (or batch) is written to the store, and
+the next one starts, so VRAM use does not grow with the size of the prompt set.
+
+By default every prompt runs on its own. That makes stored values identical to
+a live single-prompt run of the same text: in bf16 a prompt's activations
+otherwise shift slightly with the batch it shares (batch shape changes which
+matmul kernels run and how they round; up to ~5% relative in Gemma 3 1B's deep
+layers). With ``batch_prompts=True`` prompts are grouped by length under a
+``max_batch_tokens`` budget and right-padded (exact for causal models in
+float32), which is about 10x faster on a small GPU.
 """
 
 from __future__ import annotations
@@ -27,7 +33,8 @@ ProgressFn = Callable[[int, int], None]
 class CaptureConfig:
     hooks: str | list[str] | None = "all"
     max_tokens: int = 256
-    max_batch_tokens: int = 512
+    batch_prompts: bool = False  # True: faster, but bf16 values depend a little on the batch
+    max_batch_tokens: int = 512  # token budget per batch when batch_prompts is True
     store_dtype: str = "float32"
     topk: int = 10
     name: str | None = None
@@ -63,6 +70,14 @@ def make_batches(lengths: Sequence[int], max_batch_tokens: int) -> list[list[int
     if current:
         batches.append(current)
     return batches
+
+
+def plan_batches(lengths: Sequence[int], cfg: CaptureConfig) -> list[list[int]]:
+    """The batches a capture with ``cfg`` runs, in order: one prompt each unless
+    ``cfg.batch_prompts``."""
+    if not cfg.batch_prompts:
+        return [[i] for i in range(len(lengths))]
+    return make_batches(lengths, cfg.max_batch_tokens)
 
 
 def pad_batch(seqs: list[list[int]], pad_id: int) -> torch.Tensor:
@@ -107,8 +122,8 @@ class CaptureEngine:
             prompts=[t.__dict__ for t in toks],
             store_dtype=cfg.store_dtype,
             name=cfg.name,
-            meta={"max_tokens": cfg.max_tokens, "max_batch_tokens": cfg.max_batch_tokens,
-                  **cfg.meta},
+            meta={"max_tokens": cfg.max_tokens, "batch_prompts": cfg.batch_prompts,
+                  "max_batch_tokens": cfg.max_batch_tokens, **cfg.meta},
             topk=min(cfg.topk, info.d_vocab),
         )
 
@@ -117,7 +132,7 @@ class CaptureEngine:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         t0 = time.perf_counter()
-        batches = make_batches([len(t) for t in toks], cfg.max_batch_tokens)
+        batches = plan_batches([len(t) for t in toks], cfg)
         done = 0
         try:
             for batch in batches:

@@ -81,13 +81,15 @@ class Client:
 
     # -------------------------------------------------------------- capture
     def capture(self, prompts: list[str], hooks: str | list[str] | None = "all", *,
-                max_tokens: int = 256, max_batch_tokens: int = 512,
+                max_tokens: int = 256, batch_prompts: bool = False,
+                max_batch_tokens: int = 512,
                 store_dtype: str = "float32", topk: int = 10, name: str | None = None,
                 wait: bool = True, poll_seconds: float = 0.5) -> dict:
         """Capture activations. With ``wait=True`` (default) blocks until done and
         returns the capture result; otherwise returns the job."""
         body = {"prompts": prompts, "hooks": hooks, "max_tokens": max_tokens,
-                "max_batch_tokens": max_batch_tokens, "store_dtype": store_dtype,
+                "batch_prompts": batch_prompts, "max_batch_tokens": max_batch_tokens,
+                "store_dtype": store_dtype,
                 "topk": topk, "name": name}
         job = self._json("POST", "/captures", json=body)
         if not wait:

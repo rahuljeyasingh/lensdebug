@@ -55,7 +55,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     session.load(args.model, backend=args.backend, device=args.device, dtype=args.dtype,
                  revision=args.revision)
     hooks = args.hooks.split(",") if args.hooks and args.hooks != "all" else "all"
-    cfg = CaptureConfig(hooks=hooks, max_tokens=args.max_tokens,
+    cfg = CaptureConfig(hooks=hooks, max_tokens=args.max_tokens, batch_prompts=args.batch,
                         max_batch_tokens=args.max_batch_tokens, store_dtype=args.store_dtype,
                         name=args.name)
 
@@ -96,7 +96,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hooks", default="all",
                    help="'all', kinds (resid_post,attn_pattern) or points (L3.resid_post)")
     p.add_argument("--max-tokens", type=int, default=256)
-    p.add_argument("--max-batch-tokens", type=int, default=512)
+    p.add_argument("--batch", action="store_true",
+                   help="batch prompts by length: ~10x faster, but bf16 values then depend "
+                        "slightly on which prompts share a batch")
+    p.add_argument("--max-batch-tokens", type=int, default=512,
+                   help="token budget per batch with --batch")
     p.add_argument("--store-dtype", default="float32", choices=["float32", "float16"])
     p.add_argument("--name", default=None)
     _add_model_args(p)
