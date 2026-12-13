@@ -81,14 +81,19 @@ layer) or a list of points (`["L3.resid_post", "L5.attn_pattern"]`).
   a backend. It lists hook points, runs a forward pass that streams each
   activation to a callback, applies interventions, and unembeds residual
   vectors (the logit lens).
-- **Capture engine** (`capture.py`): batches prompts by length under a token
-  budget, right-pads (exact for causal models), copies each activation to the
-  CPU as soon as the forward pass produces it, and writes batch by batch, so
-  VRAM use does not grow with the prompt set. It also keeps the top-k final
-  predictions per token, never the full logits.
-- **Store** (`store.py`): one Zarr group per capture run, token-major and
-  chunked along tokens, so one prompt or one layer can be read without the
-  rest. SQLite holds models, runs and prompts (text, token ids, token strings).
+- **Capture engine** (`capture.py`): copies each activation to the CPU as
+  soon as the forward pass produces it and writes prompt by prompt, so VRAM use
+  does not grow with the prompt set. It keeps the top-k final predictions per
+  token, never the full logits. By default each prompt runs on its own, so
+  stored values are identical to a live run of the same prompt. `--batch`
+  (`batch_prompts=True`) groups prompts by length under a token budget and
+  right-pads them: about 10x faster, but in bf16 a prompt's values then shift
+  slightly with the batch it shares (up to ~5% relative in Gemma 3 1B's deep
+  layers), because batch shape changes how the matmuls round.
+- **Store** (`store.py`): one Zarr group per capture run, token-major, chunked
+  every 64 tokens inside 2048-token shards, so one prompt or one layer can be
+  read without the rest. SQLite holds models, runs and prompts (text, token
+  ids, token strings).
 - **Session** (`session.py`): loads one model at a time, unloading the
   previous one, and serialises GPU work.
 - **API / SDK** (`api.py`, `sdk.py`): long captures run as background jobs;
@@ -102,8 +107,8 @@ pytest --run-slow      # also real GPT-2 small and Pythia-70M from the Hub
 python scripts/exit_check.py   # milestone 1 exit check on Gemma 3 1B (needs a GPU)
 ```
 
-The tests check that batched, padded capture gives the same values as running
-each prompt alone, that `resid_post = resid_pre + attn_out + mlp_out`, that the
+The tests check that default capture equals a live single-prompt run exactly,
+that batched, padded capture matches it in float32, that `resid_post = resid_pre + attn_out + mlp_out`, that the
 logit lens on the last layer reproduces the model's logits, and that everything
 round-trips through the store and the API.
 
@@ -111,8 +116,19 @@ round-trips through the store and the API.
 
 `scripts/exit_check.py` captures all 130 hook points (26 layers × 5 kinds) for
 100 chat-formatted prompts on Gemma 3 1B instruct in bf16, reloads every array
-from a fresh store, recomputes three prompts to compare, and checks that peak
-reserved GPU memory stays under 4 GB. It writes `exit_check_report.json`.
+from a fresh store, recomputes three prompts in the batches they were captured
+in to compare, and checks that peak reserved GPU memory stays under 4 GB. It
+writes `exit_check_report.json`. Add `--batch` to test batched capture.
+
+Results on an RTX 3050 Laptop GPU (4 GB), 2,545 tokens:
+
+| | One prompt at a time (default) | `--batch` |
+|---|---|---|
+| Capture | 76.5 s | 7.7 s |
+| Peak GPU memory (allocated / reserved) | 2.00 / 3.04 GiB | 2.87 / 3.06 GiB |
+| Reload of all 13,000 arrays | 20.1 s | 16.5 s |
+| On disk | 0.43 GiB | 0.43 GiB |
+| Worst difference from a live single-prompt run | 0 | 4.8% (attn_out, deep layers) |
 
 ## Licence
 

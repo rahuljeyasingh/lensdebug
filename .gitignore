@@ -11,3 +11,5 @@ build/
 store/
 *.zarr/
 *.sqlite
+# exit check output
+exit_check_report*.json
