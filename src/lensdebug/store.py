@@ -12,8 +12,11 @@ Every array is token-major: the tokens of all prompts in a run are laid end to
 end, and prompt ``i`` owns rows ``tok_start .. tok_start + n_tokens``. Residual
 kinds are ``[n_tokens, d_model]``. Attention patterns are
 ``[n_tokens, n_heads, max_len]``: one row per query token, keys padded with
-zeros to the longest prompt in the run. Chunking along the token axis means
-reading one prompt or one layer touches only the chunks it needs.
+zeros to the longest prompt in the run.
+
+Activation arrays are chunked every 64 tokens, so reading one prompt
+decompresses little more than that prompt, and chunks are packed into shards
+of 2048 tokens, so a run of thousands of prompts stays at a few files per hook.
 """
 
 from __future__ import annotations
@@ -71,7 +74,8 @@ CREATE TABLE IF NOT EXISTS prompts (
 );
 """
 
-CHUNK_TOKENS = 256
+CHUNK_TOKENS = 64  # read granularity along the token axis
+SHARD_TOKENS = 2048  # chunks per file = SHARD_TOKENS / CHUNK_TOKENS
 STORE_DTYPES = ("float32", "float16")
 
 
@@ -122,6 +126,7 @@ class ActivationStore:
         self._db.commit()
         self._groups: dict[str, zarr.Group] = {}  # runs being written
         self._read_groups: dict[str, zarr.Group] = {}
+        self._read_arrays: dict[tuple[str, str], zarr.Array] = {}
 
     # ----------------------------------------------------------------- models
     def register_model(self, info: dict[str, Any]) -> None:
@@ -163,19 +168,17 @@ class ActivationStore:
         group = zarr.open_group(self._run_path(run_id), mode="w")
         group.attrs.update({"run_id": run_id, "model": model_info["name"]})
         comp = ZstdCodec(level=3)
-        group.create_array("tokens", shape=(0,), chunks=(CHUNK_TOKENS * 16,), dtype="int32",
+        group.create_array("tokens", shape=(0,), chunks=(SHARD_TOKENS,), dtype="int32",
                            compressors=comp)
         if topk:
-            group.create_array("topk_ids", shape=(0, topk), chunks=(CHUNK_TOKENS * 4, topk),
+            group.create_array("topk_ids", shape=(0, topk), chunks=(SHARD_TOKENS // 4, topk),
                                dtype="int32", compressors=comp)
-            group.create_array("topk_logits", shape=(0, topk), chunks=(CHUNK_TOKENS * 4, topk),
+            group.create_array("topk_logits", shape=(0, topk), chunks=(SHARD_TOKENS // 4, topk),
                                dtype="float32", compressors=comp)
         for hp in hooks:
-            if hp.kind is HookKind.ATTN_PATTERN:
-                shape, chunks = (0, n_heads, max_len), (CHUNK_TOKENS, n_heads, max(max_len, 1))
-            else:
-                shape, chunks = (0, d_model), (CHUNK_TOKENS, d_model)
-            group.create_array(hp.name, shape=shape, chunks=chunks, dtype=store_dtype,
+            inner = (n_heads, max(max_len, 1)) if hp.kind is HookKind.ATTN_PATTERN else (d_model,)
+            group.create_array(hp.name, shape=(0, *inner), chunks=(CHUNK_TOKENS, *inner),
+                               shards=(SHARD_TOKENS, *inner), dtype=store_dtype,
                                compressors=comp)
         self._groups[run_id] = group
 
@@ -248,6 +251,7 @@ class ActivationStore:
             self._db.commit()
         self._groups.pop(run_id, None)
         self._read_groups.pop(run_id, None)
+        self._read_arrays = {k: v for k, v in self._read_arrays.items() if k[0] != run_id}
         shutil.rmtree(self._run_path(run_id), ignore_errors=True)
 
     def list_runs(self) -> list[RunRecord]:
@@ -285,10 +289,7 @@ class ActivationStore:
         p = self.prompt(run_id, idx)
         if p.tok_start is None:
             raise KeyError(f"Prompt {idx} of run {run_id!r} was not captured")
-        group = self._group(run_id)
-        if hp.name not in group:
-            raise KeyError(f"Run {run_id!r} did not capture {hp.name}")
-        data = group[hp.name][p.tok_start : p.tok_start + p.n_tokens]
+        data = self._array(run_id, hp.name)[p.tok_start : p.tok_start + p.n_tokens]
         if hp.kind is HookKind.ATTN_PATTERN:
             data = np.ascontiguousarray(data[:, :, : p.n_tokens].transpose(1, 0, 2))
         return data
@@ -303,9 +304,8 @@ class ActivationStore:
 
     def topk(self, run_id: str, idx: int) -> tuple[np.ndarray, np.ndarray]:
         p = self.prompt(run_id, idx)
-        group = self._group(run_id)
         sl = slice(p.tok_start, p.tok_start + p.n_tokens)
-        return group["topk_ids"][sl], group["topk_logits"][sl]
+        return self._array(run_id, "topk_ids")[sl], self._array(run_id, "topk_logits")[sl]
 
     def iter_prompt_activations(
         self, run_id: str, hook: str | HookPoint, indices: Iterable[int] | None = None
@@ -337,6 +337,19 @@ class ActivationStore:
         if mode == "r" and self.get_run(run_id).status != "running":
             self._read_groups[run_id] = group
         return group
+
+    def _array(self, run_id: str, name: str) -> zarr.Array:
+        """An array of a run, opened once per store for finished runs."""
+        key = (run_id, name)
+        if key in self._read_arrays:
+            return self._read_arrays[key]
+        group = self._group(run_id)
+        if name not in group:
+            raise KeyError(f"Run {run_id!r} did not capture {name}")
+        arr = group[name]
+        if run_id in self._read_groups:  # the run is finished, so the array is final
+            self._read_arrays[key] = arr
+        return arr
 
     def _lengths(self, run_id: str, indices: list[int]) -> list[int]:
         return [self.prompt(run_id, i).n_tokens for i in indices]

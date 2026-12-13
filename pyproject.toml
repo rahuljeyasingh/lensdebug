@@ -8,7 +8,7 @@ version = "0.1.0.dev0"
 description = "A debugger for open-weight LLMs: capture, explore and intervene on model internals to build intuition for model behavior."
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "torch>=2.4",
     "transformers>=4.50",
@@ -36,4 +36,4 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"

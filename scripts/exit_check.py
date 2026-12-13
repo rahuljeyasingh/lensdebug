@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from lensdebug.adapters import load_model
-from lensdebug.capture import CaptureConfig, CaptureEngine
+from lensdebug.capture import CaptureConfig, CaptureEngine, make_batches, pad_batch
 from lensdebug.hooks import HookKind, HookPoint, all_hook_points
 from lensdebug.store import ActivationStore
 
@@ -52,6 +52,10 @@ TEMPLATES = [
 def make_prompts(n: int) -> list[str]:
     combos = itertools.product(TEMPLATES, TOPICS)
     return [tpl.format(t=topic) for tpl, topic in itertools.islice(combos, n)]
+
+
+def rel_error(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a - b).norm() / (b.norm() + 1e-6))
 
 
 def gib(n: int | None) -> str:
@@ -145,23 +149,39 @@ def main() -> int:
     for line in bad[:10]:
         print("   ", line)
 
-    # ---- stored values match a fresh single-prompt forward pass
-    worst = 0.0
-    for idx in (0, len(prompts) // 2, len(prompts) - 1):
-        p = store.prompt(run.id, idx)
-        got: dict[str, torch.Tensor] = {}
+    # ---- stored values match the model, recomputed in the batch they were captured in.
+    # The same batch gives the same kernels, so this checks the disk round trip exactly.
+    # Running a prompt on its own instead is reported separately: in bf16 the result
+    # depends a little on batch shape (different matmul kernels round differently).
+    records = store.prompts(run.id)
+    lengths = [p.n_tokens for p in records]
+    batches = make_batches(lengths, args.max_batch_tokens)
+    same_batch_worst = 0.0
+    alone_drift: dict[str, float] = {}
+    for idx in sorted({0, len(prompts) // 2, len(prompts) - 1}):
+        batch = next(b for b in batches if idx in b)
+        row, n = batch.index(idx), lengths[idx]
+        in_batch: dict[str, torch.Tensor] = {}
+        alone: dict[str, torch.Tensor] = {}
         ad.run_with_capture(
-            torch.tensor([p.token_ids]), hooks,
-            lambda hp, a, got=got: got.__setitem__(hp.name, a[0].float().cpu()),
+            pad_batch([records[i].token_ids for i in batch], ad.pad_token_id), hooks,
+            lambda hp, a, d=in_batch, r=row: d.__setitem__(hp.name, a[r].float().cpu()),
+        )
+        ad.run_with_capture(
+            torch.tensor([records[idx].token_ids]), hooks,
+            lambda hp, a, d=alone: d.__setitem__(hp.name, a[0].float().cpu()),
         )
         for name in run.hooks:
-            stored = torch.from_numpy(store.activations(run.id, name, idx).astype(np.float32))
-            fresh = got[name]
-            rel = float((stored - fresh).norm() / (fresh.norm() + 1e-6))
-            worst = max(worst, rel)
-    # batched vs single runs differ slightly in bf16; 2% relative error is far below any signal
-    tol = 2e-2 if info.dtype in ("bfloat16", "float16") else 1e-4
-    checks[f"stored == recomputed (worst rel. error {worst:.1e} <= {tol:.0e})"] = worst <= tol
+            hp = HookPoint.parse(name)
+            stored = torch.from_numpy(store.activations(run.id, hp, idx).astype(np.float32))
+            fresh = in_batch[name]
+            fresh = fresh[:, :n, :n] if hp.kind is HookKind.ATTN_PATTERN else fresh[:n]
+            same_batch_worst = max(same_batch_worst, rel_error(stored, fresh))
+            kind = hp.kind.value
+            alone_drift[kind] = max(alone_drift.get(kind, 0.0), rel_error(stored, alone[name]))
+    tol = 1e-3 if info.dtype in ("bfloat16", "float16") else 1e-5
+    checks[f"stored == recomputed in the same batch (worst rel. error {same_batch_worst:.1e}"
+           f" <= {tol:.0e})"] = same_batch_worst <= tol
 
     if cuda and args.budget_gb > 0:
         budget = args.budget_gb * 2**30
@@ -174,6 +194,8 @@ def main() -> int:
         "load_seconds": load_s, "weights_gpu_bytes": after_load,
         "peak_allocated_bytes": res.peak_vram_bytes, "peak_reserved_bytes": peak_reserved,
         "disk_bytes": res.disk_bytes, "checks": checks,
+        "same_batch_rel_error": same_batch_worst,
+        "batch_of_one_rel_error_by_kind": alone_drift,
         "gpu": torch.cuda.get_device_name() if cuda else None,
         "torch": torch.__version__,
     }
@@ -182,6 +204,10 @@ def main() -> int:
     if not args.keep and args.store is None:
         shutil.rmtree(store_dir, ignore_errors=True)
 
+    print("\nFor information: the same prompts run alone instead of in their batch differ from")
+    print("the stored values by (worst relative error per kind):")
+    for kind, err in alone_drift.items():
+        print(f"  {kind:13s} {err:.1e}")
     print("\nChecks:")
     for name, ok in checks.items():
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}")

@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import io
 import time
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import numpy as np
-from typing_extensions import Self
 
 
 class EngineError(RuntimeError):
